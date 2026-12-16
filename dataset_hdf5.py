@@ -49,6 +49,11 @@ def remap_manifest_entries(
     return remapped
 
 
+def preload_episode_latents(entries: List[Dict[str, Any]]) -> List[Dict[str, torch.Tensor]]:
+    """Preload stage_latent_cache .pt files once in memory for reuse across sequential stages 0..5."""
+    return [torch.load(ep["latent_file"], map_location="cpu", weights_only=False) for ep in entries]
+
+
 def compute_norm_stats(entries: List[Dict[str, Any]]) -> Dict[str, torch.Tensor]:
     """Compute state_mean/std (77-d) and action_mean/std (20-d) across HDF5 episodes."""
     states: List[np.ndarray] = []
@@ -80,6 +85,7 @@ class ECM2027FusedHDF5Dataset(Dataset):
         image_size: int = 224,
         sample_stride: int = 1,
         augment: bool = False,
+        preloaded_latents: Optional[List[Dict[str, torch.Tensor]]] = None,
     ) -> None:
         self.entries = entries
         self.cameras = cameras
@@ -97,11 +103,11 @@ class ECM2027FusedHDF5Dataset(Dataset):
             else None
         )
 
-        self.latents: List[Dict[str, torch.Tensor]] = []
+        self.latents: List[Dict[str, torch.Tensor]] = (
+            preloaded_latents if preloaded_latents is not None else preload_episode_latents(entries)
+        )
         self.samples: List[Tuple[int, int]] = []
         for ep_idx, ep in enumerate(entries):
-            lat = torch.load(ep["latent_file"], map_location="cpu", weights_only=False)
-            self.latents.append(lat)
             t_len = int(ep["num_frames"])
             for t in range(0, t_len, max(1, sample_stride)):
                 self.samples.append((ep_idx, t))
@@ -145,7 +151,6 @@ class ECM2027FusedHDF5Dataset(Dataset):
         for cam in self.cameras:
             img_t = torch.from_numpy(np.asarray(obs[cam][t])).permute(2, 0, 1).float().div_(255.0)
             if self.img_aug is not None:
-                # Single-pass crop+resize preserves crisp high-frequency edges for pool_grid=12
                 img_t = self.img_aug(img_t).clamp_(0.0, 1.0)
             elif img_t.shape[-2:] != (self.image_size, self.image_size):
                 img_t = F.interpolate(
@@ -189,6 +194,7 @@ class StageFilteredHDF5Dataset(ECM2027FusedHDF5Dataset):
         image_size: int = 224,
         sample_stride: int = 1,
         augment: bool = False,
+        preloaded_latents: Optional[List[Dict[str, torch.Tensor]]] = None,
     ) -> None:
         super().__init__(
             entries=entries,
@@ -197,6 +203,7 @@ class StageFilteredHDF5Dataset(ECM2027FusedHDF5Dataset):
             image_size=image_size,
             sample_stride=sample_stride,
             augment=augment,
+            preloaded_latents=preloaded_latents,
         )
         if target_stage is not None and target_stage >= 0:
             self.samples = [

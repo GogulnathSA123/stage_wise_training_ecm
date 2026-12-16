@@ -6,21 +6,31 @@ import torch.nn as nn
 class DINOv2VisionBackbone(nn.Module):
     """Pre-trained DINOv2 visual backbone for dense spatial patch representation."""
 
-    def __init__(self, model_name="dinov2_vitl14", d_model=1024, freeze=True, pool_spatial=True, pool_grid=12):
+    def __init__(
+        self,
+        model_name="dinov2_vitl14",
+        d_model=1024,
+        freeze=True,
+        pool_spatial=True,
+        pool_grid=12,
+        shared_dinov2=None,
+    ):
         super().__init__()
         self.model_name = model_name
         self.pool_spatial = pool_spatial
         self.pool_grid = pool_grid
 
-        print(f"Loading pre-trained DINOv2 backbone '{model_name}' with pool_grid={pool_grid}...")
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", category=UserWarning, module=".*dinov2.*")
-            self.dinov2 = torch.hub.load("facebookresearch/dinov2", model_name)
+        if shared_dinov2 is not None:
+            self.dinov2 = shared_dinov2
+        else:
+            print(f"Loading pre-trained DINOv2 backbone '{model_name}' with pool_grid={pool_grid}...")
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", category=UserWarning, module=".*dinov2.*")
+                self.dinov2 = torch.hub.load("facebookresearch/dinov2", model_name)
 
         self.raw_embed_dim = self.dinov2.embed_dim
 
         if freeze:
-            print("Freezing DINOv2 parameters for fast training and low GPU memory footprint.")
             self.dinov2.eval()
             for param in self.dinov2.parameters():
                 param.requires_grad = False

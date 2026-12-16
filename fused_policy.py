@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -57,6 +57,7 @@ class FusedStageRoboMambaACTPolicy(nn.Module):
         stage_top_m_patches: int = 32,
         freeze_stage_classifier: bool = True,
         gradient_checkpointing: bool = False,
+        shared_dinov2: Optional[nn.Module] = None,
     ) -> None:
         super().__init__()
         self.chunk_size = chunk_size
@@ -79,6 +80,7 @@ class FusedStageRoboMambaACTPolicy(nn.Module):
             freeze=freeze_dino,
             pool_spatial=True,
             pool_grid=pool_grid,
+            shared_dinov2=shared_dinov2,
         )
         dino_dim = int(self.vision.raw_embed_dim)
 
