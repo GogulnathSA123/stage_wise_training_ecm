@@ -1,4 +1,4 @@
-"""Portable Stage-Wise Policy Training (Stages 0-5 or all stages) with W&B + Ctrl+C Save."""
+"""Stage-Wise Policy Training (Stages 0-5 or All Stages) Optimized for NVIDIA RTX 5090 (32 GB Blackwell)."""
 
 from __future__ import annotations
 
@@ -7,11 +7,13 @@ import csv
 from datetime import datetime
 import json
 import math
+import os
 from pathlib import Path
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 from tqdm import tqdm
@@ -26,6 +28,32 @@ from dataset_hdf5 import StageFilteredHDF5Dataset, compute_norm_stats, remap_man
 from fused_policy import FusedStageRoboMambaACTPolicy
 
 
+def _configure_rtx5090_backends(device: torch.device, tcfg: Dict[str, Any]) -> torch.dtype:
+    """Configure Blackwell (sm_120) Tensor Cores: BF16, TF32 matmul/cuDNN, Flash SDPA, cuDNN benchmark."""
+    if device.type != "cuda":
+        return torch.float32
+
+    use_tf32 = bool(tcfg.get("tf32", True))
+    torch.backends.cuda.matmul.allow_tf32 = use_tf32
+    torch.backends.cudnn.allow_tf32 = use_tf32
+    if use_tf32:
+        torch.set_float32_matmul_precision("high")
+
+    torch.backends.cudnn.benchmark = bool(tcfg.get("cudnn_benchmark", True))
+
+    if hasattr(torch.backends.cuda, "enable_flash_sdp"):
+        torch.backends.cuda.enable_flash_sdp(True)
+    if hasattr(torch.backends.cuda, "enable_mem_efficient_sdp"):
+        torch.backends.cuda.enable_mem_efficient_sdp(True)
+
+    req_prec = str(tcfg.get("precision", "bfloat16")).lower()
+    if req_prec in ("bfloat16", "bf16") and torch.cuda.is_bf16_supported():
+        return torch.bfloat16
+    if req_prec in ("float16", "fp16"):
+        return torch.float16
+    return torch.float32
+
+
 def _safe_gpu_util(device: torch.device) -> float:
     if device.type != "cuda" or not hasattr(torch.cuda, "utilization"):
         return 0.0
@@ -33,6 +61,42 @@ def _safe_gpu_util(device: torch.device) -> float:
         return float(torch.cuda.utilization(device))
     except Exception:
         return 0.0
+
+
+def _build_adamw_optimizer(
+    model: nn.Module,
+    lr: float,
+    weight_decay: float,
+    betas: Tuple[float, float],
+    use_fused: bool,
+    device: torch.device,
+) -> torch.optim.AdamW:
+    """Build decoupled AdamW excluding 1D norms/biases and Mamba SSM state parameters (A_log, D) from decay."""
+    decay_params: List[nn.Parameter] = []
+    no_decay_params: List[nn.Parameter] = []
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        if param.ndim < 2 or name.endswith(".bias") or name.endswith(".A_log") or name.endswith(".D") or "norm" in name.lower():
+            no_decay_params.append(param)
+        else:
+            decay_params.append(param)
+
+    param_groups = [
+        {"params": decay_params, "weight_decay": weight_decay},
+        {"params": no_decay_params, "weight_decay": 0.0},
+    ]
+    if use_fused and device.type == "cuda":
+        try:
+            return torch.optim.AdamW(param_groups, lr=lr, betas=betas, fused=True)
+        except Exception:
+            pass
+    return torch.optim.AdamW(param_groups, lr=lr, betas=betas)
+
+
+def _unwrap_state_dict(model: nn.Module) -> Dict[str, torch.Tensor]:
+    raw_model = getattr(model, "_orig_mod", model)
+    return raw_model.state_dict()
 
 
 def compute_act_cvae_loss(
@@ -45,7 +109,8 @@ def compute_act_cvae_loss(
     action_std: Optional[torch.Tensor] = None,
     eef_weight: float = 2.5,
     grip_weight: float = 2.0,
-) -> tuple[torch.Tensor, Dict[str, float]]:
+    return_tensors: bool = False,
+) -> tuple[torch.Tensor, Dict[str, Any]]:
     l1_xyz = 0.5 * (
         F.l1_loss(pred_actions_norm[..., 0:3], target_actions_norm[..., 0:3])
         + F.l1_loss(pred_actions_norm[..., 7:10], target_actions_norm[..., 7:10])
@@ -78,6 +143,14 @@ def compute_act_cvae_loss(
     mu_f, lv_f = mu.float(), logvar.float()
     kl_loss = torch.clamp(-0.5 * torch.sum(1.0 + lv_f - mu_f.pow(2) - lv_f.exp(), dim=-1).mean(), min=0.0)
     total = l1_loss + kl_weight * kl_loss
+
+    if return_tensors:
+        # Stack into one vector so the training loop avoids 7 per-micro-step CUDA stream syncs
+        packed = torch.stack(
+            [total.detach(), l1_loss.detach(), kl_loss.detach(), l1_xyz.detach(), l1_quat.detach(), l1_grip.detach(), l1_base.detach()]
+        ).float()
+        return total, {"packed": packed}
+
     return total, {
         "total": float(total.item()),
         "l1": float(l1_loss.item()),
@@ -89,36 +162,44 @@ def compute_act_cvae_loss(
     }
 
 
-def make_lr_lambda(warmup_steps: int, total_steps: int, min_ratio: float = 1e-6 / 2e-4):
+def make_lr_lambda(warmup_steps: int, total_steps: int, min_ratio: float = 1e-6 / 3e-4):
     def lr_lambda(step: int) -> float:
         if step < warmup_steps:
             return float(step + 1) / float(max(1, warmup_steps))
-        progress = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+        progress = min(1.0, max(0.0, float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))))
         cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
         return min_ratio + (1.0 - min_ratio) * cosine
+
     return lr_lambda
 
 
 def main() -> None:
     default_cfg = str(Path(__file__).resolve().parent / "config.yaml")
-    parser = argparse.ArgumentParser(description="Stage-wise training for FusedStageRoboMambaACTPolicy")
+    parser = argparse.ArgumentParser(description="RTX 5090 Stage-Wise Training for FusedStageRoboMambaACTPolicy")
     parser.add_argument("--config", type=str, default=default_cfg)
     parser.add_argument("--stage-id", type=int, default=1, help="Target stage 0..5, or -1 for all stages")
     parser.add_argument("--data-dir", type=str, default=None, help="Override Roco_ChamberTask dataset path")
     parser.add_argument("--stage-cache-dir", type=str, default=None, help="Override stage_latent_cache dir")
     parser.add_argument("--save-dir", type=str, default=None, help="Override checkpoint/log output dir")
     parser.add_argument("--init-checkpoint", type=str, default=None, help="Optional warm-start .pt checkpoint")
-    parser.add_argument("--pool-grid", type=int, default=None)
+    parser.add_argument("--pool-grid", type=int, default=None, help="Spatial pool grid per camera (default: 12)")
     parser.add_argument("--max-steps", type=int, default=None)
+    parser.add_argument("--warmup-steps", type=int, default=None)
     parser.add_argument("--save-every", type=int, default=None)
-    parser.add_argument("--batch-size", type=int, default=None)
-    parser.add_argument("--grad-accum", type=int, default=None)
-    parser.add_argument("--num-workers", type=int, default=None)
-    parser.add_argument("--sample-stride", type=int, default=3)
-    parser.add_argument("--state-noise-std", type=float, default=0.02)
+    parser.add_argument("--batch-size", type=int, default=None, help="Micro-batch size (RTX 5090 default: 64)")
+    parser.add_argument("--val-batch-size", type=int, default=None, help="Eval batch size (RTX 5090 default: 128)")
+    parser.add_argument("--grad-accum", type=int, default=None, help="Grad accum steps (RTX 5090 default: 2)")
+    parser.add_argument("--lr", type=float, default=None, help="Peak learning rate (RTX 5090 default: 3e-4)")
+    parser.add_argument("--weight-decay", type=float, default=None)
+    parser.add_argument("--num-workers", type=int, default=None, help="DataLoader workers (RTX 5090 default: 8)")
+    parser.add_argument("--prefetch-factor", type=int, default=None, help="Batches prefetched per worker (default: 4)")
+    parser.add_argument("--sample-stride", type=int, default=None, help="Temporal frame stride (RTX 5090 default: 1)")
+    parser.add_argument("--state-noise-std", type=float, default=None)
     parser.add_argument("--no-augment", action="store_true")
-    parser.add_argument("--early-stop-patience", type=int, default=4)
-    parser.add_argument("--early-stop-min-delta", type=float, default=1e-4)
+    parser.add_argument("--no-grad-checkpoint", action="store_true", help="Disable Mamba activation checkpointing")
+    parser.add_argument("--compile", action="store_true", help="Enable torch.compile on Mamba/CVAE/ACT submodules")
+    parser.add_argument("--early-stop-patience", type=int, default=None)
+    parser.add_argument("--early-stop-min-delta", type=float, default=None)
     parser.add_argument("--wandb-project", type=str, default="ecm2027-robomamba-stagewise")
     parser.add_argument("--wandb-run-name", type=str, default=None)
     parser.add_argument("--wandb-mode", type=str, default="online", choices=["online", "offline", "disabled"])
@@ -134,17 +215,62 @@ def main() -> None:
 
     data_dir = args.data_dir or paths_cfg["data_dir"]
     stage_cache_dir = args.stage_cache_dir or paths_cfg["stage_latent_cache_dir"]
-    pool_grid = args.pool_grid or int(mcfg["pool_grid"])
-    batch_size = args.batch_size or int(tcfg["batch_size"])
-    grad_accum = max(1, args.grad_accum or int(tcfg.get("grad_accum_steps", 1)))
-    max_steps = args.max_steps or int(tcfg["max_steps"])
-    save_every_steps = args.save_every or int(tcfg.get("save_every_steps", 500))
-    num_workers = args.num_workers if args.num_workers is not None else int(tcfg["num_workers"])
-    warmup_steps = int(tcfg["warmup_steps"])
+    pool_grid = int(args.pool_grid if args.pool_grid is not None else mcfg.get("pool_grid", 12))
+    batch_size = int(args.batch_size if args.batch_size is not None else tcfg.get("batch_size", 64))
+    val_batch_size = int(args.val_batch_size if args.val_batch_size is not None else tcfg.get("val_batch_size", max(batch_size, 128)))
+    grad_accum = max(1, int(args.grad_accum if args.grad_accum is not None else tcfg.get("grad_accum_steps", 2)))
+    max_steps = int(args.max_steps if args.max_steps is not None else tcfg.get("max_steps", 25000))
+    save_every_steps = int(args.save_every if args.save_every is not None else tcfg.get("save_every_steps", 500))
+    learning_rate = float(args.lr if args.lr is not None else tcfg.get("learning_rate", 3.0e-4))
+    min_lr = float(tcfg.get("min_lr", 1.0e-6))
+    weight_decay = float(args.weight_decay if args.weight_decay is not None else tcfg.get("weight_decay", 1.0e-4))
+    betas_raw = tcfg.get("betas", [0.9, 0.95])
+    betas = (float(betas_raw[0]), float(betas_raw[1]))
+    warmup_cfg = int(args.warmup_steps if args.warmup_steps is not None else tcfg.get("warmup_steps", 1250))
+    warmup_steps = min(warmup_cfg, max(1, max_steps // 5)) if args.max_steps is not None and args.warmup_steps is None else warmup_cfg
+    sample_stride = max(1, int(args.sample_stride if args.sample_stride is not None else tcfg.get("sample_stride", 1)))
+    state_noise_std = float(args.state_noise_std if args.state_noise_std is not None else tcfg.get("state_noise_std", 0.02))
+    eef_weight = float(tcfg.get("eef_weight", 2.5))
+    grip_weight = float(tcfg.get("grip_weight", 2.0))
+    kl_weight = float(mcfg.get("kl_weight", 10.0))
+    grad_clip = float(tcfg.get("grad_clip", 1.0))
+    early_stop_patience = int(
+        args.early_stop_patience if args.early_stop_patience is not None else tcfg.get("early_stop_patience", 8)
+    )
+    early_stop_min_delta = float(
+        args.early_stop_min_delta if args.early_stop_min_delta is not None else tcfg.get("early_stop_min_delta", 1.0e-4)
+    )
+    grad_ckpt = (not args.no_grad_checkpoint) and bool(mcfg.get("gradient_checkpointing", True))
+    use_compile = bool(args.compile or tcfg.get("compile_model", False))
+
+    cpu_budget = os.cpu_count() or 8
+    raw_workers = int(args.num_workers if args.num_workers is not None else tcfg.get("num_workers", 8))
+    num_workers = max(0, min(raw_workers, cpu_budget))
+    prefetch_factor = int(args.prefetch_factor if args.prefetch_factor is not None else tcfg.get("prefetch_factor", 4))
 
     cfg["model"]["pool_grid"] = pool_grid
+    cfg["model"]["gradient_checkpointing"] = grad_ckpt
     cfg["training"]["batch_size"] = batch_size
+    cfg["training"]["val_batch_size"] = val_batch_size
     cfg["training"]["grad_accum_steps"] = grad_accum
+    cfg["training"]["learning_rate"] = learning_rate
+    cfg["training"]["weight_decay"] = weight_decay
+    cfg["training"]["warmup_steps"] = warmup_steps
+    cfg["training"]["max_steps"] = max_steps
+    cfg["training"]["sample_stride"] = sample_stride
+    cfg["training"]["num_workers"] = num_workers
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    amp_dtype = _configure_rtx5090_backends(device, tcfg)
+    use_grad_scaler = device.type == "cuda" and amp_dtype == torch.float16
+    scaler = torch.amp.GradScaler("cuda", enabled=use_grad_scaler)
+
+    if device.type == "cuda":
+        props = torch.cuda.get_device_properties(device)
+        vram_gb = props.total_memory / (1024 ** 3)
+        gpu_banner = f"{props.name} ({vram_gb:.1f} GB VRAM, sm_{props.major}{props.minor}, dtype={amp_dtype})"
+    else:
+        gpu_banner = "CPU"
 
     manifest_path = Path(stage_cache_dir) / "manifest.json"
     with open(manifest_path, "r") as f:
@@ -155,45 +281,77 @@ def main() -> None:
     val_entries = [e for e in all_eps if e["split"] == "val"]
 
     train_ds = StageFilteredHDF5Dataset(
-        train_entries, cameras=list(data_cfg["cameras"]), target_stage=args.stage_id,
-        chunk_size=int(mcfg["chunk_size"]), image_size=int(data_cfg["image_size"]),
-        sample_stride=args.sample_stride, augment=(not args.no_augment),
+        train_entries,
+        cameras=list(data_cfg["cameras"]),
+        target_stage=args.stage_id,
+        chunk_size=int(mcfg["chunk_size"]),
+        image_size=int(data_cfg["image_size"]),
+        sample_stride=sample_stride,
+        augment=(not args.no_augment),
     )
     val_ds = StageFilteredHDF5Dataset(
-        val_entries, cameras=list(data_cfg["cameras"]), target_stage=args.stage_id,
-        chunk_size=int(mcfg["chunk_size"]), image_size=int(data_cfg["image_size"]),
-        sample_stride=args.sample_stride, augment=False,
+        val_entries,
+        cameras=list(data_cfg["cameras"]),
+        target_stage=args.stage_id,
+        chunk_size=int(mcfg["chunk_size"]),
+        image_size=int(data_cfg["image_size"]),
+        sample_stride=sample_stride,
+        augment=False,
     )
     stage_tag = f"stage{args.stage_id}" if args.stage_id >= 0 else "all_stages"
-    print(
-        f"[{stage_tag}] train_samples={len(train_ds)} ({len(train_entries)} eps), "
-        f"val_samples={len(val_ds)} ({len(val_entries)} eps), pool_grid={pool_grid}, "
-        f"batch={batch_size}x{grad_accum}={batch_size * grad_accum}",
-        flush=True,
-    )
     if len(train_ds) == 0 or len(val_ds) == 0:
         raise RuntimeError(f"No frames found for stage_id={args.stage_id}")
 
+    micro_batch = min(batch_size, len(train_ds))
+    n_cams = len(data_cfg["cameras"])
+    vis_seq_len = n_cams * (pool_grid ** 2)
+    print(
+        f"[{stage_tag}] GPU={gpu_banner}\n"
+        f"[{stage_tag}] train_samples={len(train_ds)} ({len(train_entries)} eps, stride={sample_stride}), "
+        f"val_samples={len(val_ds)} ({len(val_entries)} eps)\n"
+        f"[{stage_tag}] pool_grid={pool_grid} ({vis_seq_len} vis + 2 ctx = {vis_seq_len + 2} Mamba tokens), "
+        f"batch={micro_batch}x{grad_accum}={micro_batch * grad_accum}, lr={learning_rate:.2e}, "
+        f"workers={num_workers}, grad_ckpt={grad_ckpt}",
+        flush=True,
+    )
+
+    loader_kwargs: Dict[str, Any] = {
+        "num_workers": num_workers,
+        "pin_memory": bool(tcfg.get("pin_memory", True)) and (device.type == "cuda"),
+        "persistent_workers": (num_workers > 0),
+    }
+    if num_workers > 0:
+        loader_kwargs["prefetch_factor"] = prefetch_factor
+
     train_loader = DataLoader(
-        train_ds, batch_size=batch_size, shuffle=True, num_workers=num_workers,
-        pin_memory=bool(tcfg["pin_memory"]), persistent_workers=(num_workers > 0), drop_last=True,
+        train_ds,
+        batch_size=micro_batch,
+        shuffle=True,
+        drop_last=(len(train_ds) >= micro_batch),
+        **loader_kwargs,
     )
     val_loader = DataLoader(
-        val_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers,
-        pin_memory=bool(tcfg["pin_memory"]), persistent_workers=(num_workers > 0),
+        val_ds,
+        batch_size=min(val_batch_size, len(val_ds)),
+        shuffle=False,
+        **loader_kwargs,
     )
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    amp_dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
-
     model = FusedStageRoboMambaACTPolicy(
-        dino_model=mcfg["dino_backbone"], freeze_dino=bool(mcfg["freeze_dino"]),
-        d_model=int(mcfg["d_model"]), n_mamba_layers=int(mcfg["n_mamba_layers"]),
+        dino_model=mcfg["dino_backbone"],
+        freeze_dino=bool(mcfg["freeze_dino"]),
+        d_model=int(mcfg["d_model"]),
+        n_mamba_layers=int(mcfg["n_mamba_layers"]),
         n_decoder_layers=int(mcfg.get("n_decoder_layers", 4)),
-        state_dim=int(mcfg["state_dim"]), action_dim=int(mcfg["action_dim"]),
-        chunk_size=int(mcfg["chunk_size"]), latent_dim=int(mcfg["latent_dim"]),
-        pool_grid=pool_grid, num_stages=int(mcfg["num_stages"]),
-        stage_hidden_dim=int(mcfg["stage_hidden_dim"]), freeze_stage_classifier=True,
+        state_dim=int(mcfg["state_dim"]),
+        action_dim=int(mcfg["action_dim"]),
+        chunk_size=int(mcfg["chunk_size"]),
+        latent_dim=int(mcfg["latent_dim"]),
+        pool_grid=pool_grid,
+        num_stages=int(mcfg["num_stages"]),
+        stage_hidden_dim=int(mcfg["stage_hidden_dim"]),
+        freeze_stage_classifier=bool(mcfg.get("freeze_stage_classifier", True)),
+        gradient_checkpointing=grad_ckpt,
     ).to(device)
 
     if args.init_checkpoint and Path(args.init_checkpoint).exists():
@@ -208,8 +366,36 @@ def main() -> None:
         model.action_std.copy_(stats["action_std"].to(device))
 
     trainable_params = [p for p in model.parameters() if p.requires_grad]
-    optimizer = torch.optim.AdamW(trainable_params, lr=float(tcfg["learning_rate"]), weight_decay=float(tcfg["weight_decay"]))
-    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, make_lr_lambda(warmup_steps, max_steps))
+    n_trainable_m = sum(p.numel() for p in trainable_params) / 1e6
+    n_total_m = sum(p.numel() for p in model.parameters()) / 1e6
+    print(f"[{stage_tag}] Parameters: {n_trainable_m:.1f}M trainable / {n_total_m:.1f}M total", flush=True)
+
+    # Snapshot frozen tensors to CPU once so best-train tracking never copies 1.24 GB of frozen DINOv2 weights
+    trainable_param_names = {name for name, p in model.named_parameters() if p.requires_grad}
+    buffer_names = {name for name, _ in model.named_buffers()}
+    mutable_keys = trainable_param_names | buffer_names
+    frozen_cpu_state: Dict[str, torch.Tensor] = {
+        k: v.detach().cpu().clone() for k, v in _unwrap_state_dict(model).items() if k not in mutable_keys
+    }
+
+    if use_compile and hasattr(torch, "compile"):
+        try:
+            model.cvae = torch.compile(model.cvae)  # type: ignore[assignment]
+            model.decoder = torch.compile(model.decoder)  # type: ignore[assignment]
+            print(f"[{stage_tag}] Enabled torch.compile on CVAE + ACT decoder", flush=True)
+        except Exception as exc:
+            print(f"[{stage_tag}] torch.compile skipped ({exc}); continuing in eager mode", flush=True)
+
+    optimizer = _build_adamw_optimizer(
+        model=model,
+        lr=learning_rate,
+        weight_decay=weight_decay,
+        betas=betas,
+        use_fused=bool(tcfg.get("fused_adamw", True)),
+        device=device,
+    )
+    min_ratio = min(1.0, max(0.0, min_lr / max(learning_rate, 1e-12)))
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, make_lr_lambda(warmup_steps, max_steps, min_ratio=min_ratio))
 
     save_dir = Path(args.save_dir or paths_cfg["save_dir"]) / stage_tag
     save_dir.mkdir(parents=True, exist_ok=True)
@@ -217,9 +403,21 @@ def main() -> None:
     jsonl_log_path = save_dir / f"train_metrics_{run_ts}.jsonl"
     csv_log_path = save_dir / f"train_metrics_{run_ts}.csv"
     csv_fields = [
-        "step", "epoch", "train_total_loss", "train_l1_loss", "train_l1_xyz", "train_l1_quat",
-        "train_l1_grip", "train_l1_base", "train_kl_loss", "lr", "val_raw_l1",
-        "gpu_mem_alloc_mb", "gpu_mem_reserved_mb", "gpu_util_pct",
+        "step",
+        "epoch",
+        "train_total_loss",
+        "train_l1_loss",
+        "train_l1_xyz",
+        "train_l1_quat",
+        "train_l1_grip",
+        "train_l1_base",
+        "train_kl_loss",
+        "lr",
+        "samples_per_sec",
+        "val_raw_l1",
+        "gpu_mem_alloc_mb",
+        "gpu_mem_reserved_mb",
+        "gpu_util_pct",
     ]
     with open(csv_log_path, "w", newline="") as cf:
         csv.DictWriter(cf, fieldnames=csv_fields).writeheader()
@@ -228,9 +426,9 @@ def main() -> None:
     if args.wandb_mode != "disabled" and wandb is not None:
         wandb_run = wandb.init(
             project=args.wandb_project,
-            name=args.wandb_run_name or f"{stage_tag}_{run_ts}",
+            name=args.wandb_run_name or f"{stage_tag}_pg{pool_grid}_bs{micro_batch}x{grad_accum}_{run_ts}",
             mode=args.wandb_mode,
-            config={**cfg, "stage_id": args.stage_id, "max_steps": max_steps},
+            config={**cfg, "stage_id": args.stage_id, "effective_batch_size": micro_batch * grad_accum},
         )
 
     best_val_l1 = float("inf")
@@ -238,22 +436,34 @@ def main() -> None:
     no_improve_evals = 0
     stop_early = False
     best_train_loss = float("inf")
-    best_train_ckpt = None
+    best_train_mutable_cpu: Optional[Dict[str, torch.Tensor]] = None
+    best_train_meta: Dict[str, Any] = {}
     global_step = 0
     micro_step = 0
     epoch = 0
-    pbar = tqdm(total=max_steps, desc=f"Training {stage_tag}", dynamic_ncols=True)
+    step_window_t0 = time.perf_counter()
+    step_window_samples = 0
+    accum_stats = torch.zeros(7, device=device, dtype=torch.float32)
+
+    pbar = tqdm(total=max_steps, desc=f"Training {stage_tag} (pg={pool_grid})", dynamic_ncols=True)
     optimizer.zero_grad(set_to_none=True)
+
+    def _assemble_best_train_ckpt() -> Optional[Dict[str, Any]]:
+        if best_train_mutable_cpu is None:
+            return None
+        full_sd = dict(frozen_cpu_state)
+        full_sd.update(best_train_mutable_cpu)
+        return {**best_train_meta, "model_state_dict": full_sd, "config": cfg}
 
     try:
         while global_step < max_steps and not stop_early:
             epoch += 1
             t0 = time.time()
             model.train()
-            model.stage_clf.eval()
             for batch in train_loader:
                 if global_step >= max_steps or stop_early:
                     break
+                bsz_cur = int(batch["images"].shape[0])
                 images = batch["images"].to(device, non_blocking=True)
                 state = batch["state"].to(device, non_blocking=True)
                 actions = batch["actions"].to(device, non_blocking=True)
@@ -263,54 +473,112 @@ def main() -> None:
                 with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=(device.type == "cuda")):
                     vis_tokens, _, _ = model._extract_shared_dino(images)
                     state_norm = (state - model.state_mean) / torch.clamp(model.state_std, min=1e-5)
-                    if args.state_noise_std > 0.0:
-                        state_norm = state_norm + args.state_noise_std * torch.randn_like(state_norm)
-                    memory = model.mamba(torch.cat([vis_tokens, model.state_encoder(state_norm).unsqueeze(1), model.stage_bridge(stage_h, stage_probs)], dim=1))
+                    if state_noise_std > 0.0:
+                        state_norm = state_norm + state_noise_std * torch.randn_like(state_norm)
+                    seq_tokens = torch.cat(
+                        [vis_tokens, model.state_encoder(state_norm).unsqueeze(1), model.stage_bridge(stage_h, stage_probs)],
+                        dim=1,
+                    )
+                    memory = model.mamba(seq_tokens)
                     actions_norm = (actions - model.action_mean) / torch.clamp(model.action_std, min=1e-5)
                     z, mu, logvar = model.cvae(actions_norm, state_norm)
                     pred_norm = model.decoder(memory, z, state_norm)
-                    loss, lstats = compute_act_cvae_loss(
-                        pred_norm, actions_norm, mu, logvar, float(mcfg["kl_weight"]),
-                        action_mean=model.action_mean, action_std=model.action_std,
+                    loss, lpack = compute_act_cvae_loss(
+                        pred_norm,
+                        actions_norm,
+                        mu,
+                        logvar,
+                        kl_weight=kl_weight,
+                        action_mean=model.action_mean,
+                        action_std=model.action_std,
+                        eef_weight=eef_weight,
+                        grip_weight=grip_weight,
+                        return_tensors=True,
                     )
 
-                (loss / grad_accum).backward()
+                scaled_loss = loss / grad_accum
+                if use_grad_scaler:
+                    scaler.scale(scaled_loss).backward()
+                else:
+                    scaled_loss.backward()
+
+                accum_stats += lpack["packed"] / grad_accum
+                step_window_samples += bsz_cur
                 micro_step += 1
                 if micro_step % grad_accum != 0:
                     continue
 
-                torch.nn.utils.clip_grad_norm_(trainable_params, float(tcfg["grad_clip"]))
-                optimizer.step()
+                if use_grad_scaler:
+                    scaler.unscale_(optimizer)
+                    torch.nn.utils.clip_grad_norm_(trainable_params, grad_clip)
+                    scaler.step(optimizer)
+                    scaler.update()
+                else:
+                    torch.nn.utils.clip_grad_norm_(trainable_params, grad_clip)
+                    optimizer.step()
+
                 scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
                 global_step += 1
                 pbar.update(1)
 
-                cur_train_loss = float(lstats["total"])
+                # Single vector GPU->CPU sync per optimizer step
+                vals = accum_stats.cpu().tolist()
+                accum_stats.zero_()
+                lstats = {
+                    "total": float(vals[0]),
+                    "l1": float(vals[1]),
+                    "kl": float(vals[2]),
+                    "l1_xyz": float(vals[3]),
+                    "l1_quat": float(vals[4]),
+                    "l1_grip": float(vals[5]),
+                    "l1_base": float(vals[6]),
+                }
+
+                cur_train_loss = lstats["total"]
                 if 0.0 < cur_train_loss < best_train_loss:
                     best_train_loss = cur_train_loss
-                    best_train_ckpt = {
-                        "global_step": global_step, "epoch": epoch,
-                        "model_state_dict": {k: v.detach().cpu().clone() for k, v in model.state_dict().items()},
-                        "config": cfg, "train_loss": best_train_loss, "train_l1": float(lstats["l1"]),
+                    cur_sd = _unwrap_state_dict(model)
+                    best_train_mutable_cpu = {
+                        k: cur_sd[k].detach().cpu().clone() for k in mutable_keys if k in cur_sd
+                    }
+                    best_train_meta = {
+                        "global_step": global_step,
+                        "epoch": epoch,
+                        "train_loss": best_train_loss,
+                        "train_l1": lstats["l1"],
                     }
 
                 if global_step % 10 == 0 or global_step == max_steps:
+                    dt_win = max(1e-6, time.perf_counter() - step_window_t0)
+                    samples_per_sec = step_window_samples / dt_win
+                    step_window_t0 = time.perf_counter()
+                    step_window_samples = 0
+
                     cur_lr = float(scheduler.get_last_lr()[0])
                     gpu_alloc_mb = float(torch.cuda.memory_allocated(device) / (1024 ** 2)) if device.type == "cuda" else 0.0
                     gpu_res_mb = float(torch.cuda.memory_reserved(device) / (1024 ** 2)) if device.type == "cuda" else 0.0
                     gpu_util = _safe_gpu_util(device)
-                    pbar.set_postfix(ep=epoch, l1=f"{lstats['l1']:.4f}", kl=f"{lstats['kl']:.3f}", lr=f"{cur_lr:.2e}")
+                    pbar.set_postfix(
+                        ep=epoch,
+                        l1=f"{lstats['l1']:.4f}",
+                        kl=f"{lstats['kl']:.3f}",
+                        lr=f"{cur_lr:.2e}",
+                        sps=f"{samples_per_sec:.0f}",
+                    )
                     row = {
-                        "step": global_step, "epoch": epoch,
-                        "train_total_loss": round(float(lstats["total"]), 6),
-                        "train_l1_loss": round(float(lstats["l1"]), 6),
-                        "train_l1_xyz": round(float(lstats["l1_xyz"]), 6),
-                        "train_l1_quat": round(float(lstats["l1_quat"]), 6),
-                        "train_l1_grip": round(float(lstats["l1_grip"]), 6),
-                        "train_l1_base": round(float(lstats["l1_base"]), 6),
-                        "train_kl_loss": round(float(lstats["kl"]), 6),
-                        "lr": cur_lr, "val_raw_l1": None,
+                        "step": global_step,
+                        "epoch": epoch,
+                        "train_total_loss": round(lstats["total"], 6),
+                        "train_l1_loss": round(lstats["l1"], 6),
+                        "train_l1_xyz": round(lstats["l1_xyz"], 6),
+                        "train_l1_quat": round(lstats["l1_quat"], 6),
+                        "train_l1_grip": round(lstats["l1_grip"], 6),
+                        "train_l1_base": round(lstats["l1_base"], 6),
+                        "train_kl_loss": round(lstats["kl"], 6),
+                        "lr": cur_lr,
+                        "samples_per_sec": round(samples_per_sec, 1),
+                        "val_raw_l1": None,
                         "gpu_mem_alloc_mb": round(gpu_alloc_mb, 1),
                         "gpu_mem_reserved_mb": round(gpu_res_mb, 1),
                         "gpu_util_pct": round(gpu_util, 1),
@@ -322,10 +590,16 @@ def main() -> None:
                     if wandb_run is not None:
                         wandb_run.log(
                             {
-                                "train/total_loss": row["train_total_loss"], "train/l1_loss": row["train_l1_loss"],
-                                "train/l1_xyz": row["train_l1_xyz"], "train/l1_quat": row["train_l1_quat"],
-                                "train/l1_grip": row["train_l1_grip"], "train/l1_base": row["train_l1_base"],
-                                "train/kl_loss": row["train_kl_loss"], "train/lr": cur_lr, "train/epoch": epoch,
+                                "train/total_loss": row["train_total_loss"],
+                                "train/l1_loss": row["train_l1_loss"],
+                                "train/l1_xyz": row["train_l1_xyz"],
+                                "train/l1_quat": row["train_l1_quat"],
+                                "train/l1_grip": row["train_l1_grip"],
+                                "train/l1_base": row["train_l1_base"],
+                                "train/kl_loss": row["train_kl_loss"],
+                                "train/lr": cur_lr,
+                                "train/epoch": epoch,
+                                "system/samples_per_sec": row["samples_per_sec"],
                                 "system/gpu_mem_alloc_mb": row["gpu_mem_alloc_mb"],
                                 "system/gpu_mem_reserved_mb": row["gpu_mem_reserved_mb"],
                                 "system/gpu_util_pct": row["gpu_util_pct"],
@@ -335,9 +609,11 @@ def main() -> None:
 
                 if global_step % save_every_steps == 0 or global_step == max_steps:
                     model.eval()
-                    val_l1s = []
+                    val_l1_sum = 0.0
+                    val_count = 0
                     with torch.no_grad():
                         for vbatch in val_loader:
+                            v_bsz = int(vbatch["images"].shape[0])
                             v_img = vbatch["images"].to(device, non_blocking=True)
                             v_st = vbatch["state"].to(device, non_blocking=True)
                             v_act = vbatch["actions"].to(device, non_blocking=True)
@@ -346,18 +622,36 @@ def main() -> None:
                             with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=(device.type == "cuda")):
                                 vis_t, _, _ = model._extract_shared_dino(v_img)
                                 st_n = (v_st - model.state_mean) / torch.clamp(model.state_std, min=1e-5)
-                                mem = model.mamba(torch.cat([vis_t, model.state_encoder(st_n).unsqueeze(1), model.stage_bridge(v_sh, v_sp)], dim=1))
+                                mem = model.mamba(
+                                    torch.cat(
+                                        [vis_t, model.state_encoder(st_n).unsqueeze(1), model.stage_bridge(v_sh, v_sp)],
+                                        dim=1,
+                                    )
+                                )
                                 z0 = torch.zeros(v_st.shape[0], model.latent_dim, device=device, dtype=vis_t.dtype)
                                 pred_act = model.decoder(mem, z0, st_n) * model.action_std + model.action_mean
-                            val_l1s.append(float(F.l1_loss(pred_act, v_act).item()))
-                    mean_val_l1 = sum(val_l1s) / max(1, len(val_l1s))
-                    tqdm.write(f"Step {global_step:06d}/{max_steps} (ep {epoch}, {time.time()-t0:.1f}s) | val_raw_l1={mean_val_l1:.4f}")
+                            val_l1_sum += float(F.l1_loss(pred_act.float(), v_act.float()).item()) * v_bsz
+                            val_count += v_bsz
+                    mean_val_l1 = val_l1_sum / max(1, val_count)
+                    tqdm.write(
+                        f"Step {global_step:06d}/{max_steps} (ep {epoch}, {time.time()-t0:.1f}s) | "
+                        f"val_raw_l1={mean_val_l1:.4f} | best={min(best_val_l1, mean_val_l1):.4f}"
+                    )
                     if wandb_run is not None:
-                        wandb_run.log({"val/raw_l1": float(mean_val_l1), "val/best_raw_l1": min(best_val_l1, mean_val_l1)}, step=global_step)
-                    ckpt = {"global_step": global_step, "epoch": epoch, "model_state_dict": model.state_dict(), "config": cfg, "val_raw_l1": mean_val_l1}
+                        wandb_run.log(
+                            {"val/raw_l1": float(mean_val_l1), "val/best_raw_l1": min(best_val_l1, mean_val_l1)},
+                            step=global_step,
+                        )
+                    ckpt = {
+                        "global_step": global_step,
+                        "epoch": epoch,
+                        "model_state_dict": _unwrap_state_dict(model),
+                        "config": cfg,
+                        "val_raw_l1": mean_val_l1,
+                    }
                     torch.save(ckpt, save_dir / f"{stage_tag}_step_{global_step:06d}.pt")
                     torch.save(ckpt, save_dir / f"latest_{stage_tag}_policy.pt")
-                    if 0.0 < mean_val_l1 < (best_val_l1 - args.early_stop_min_delta):
+                    if 0.0 < mean_val_l1 < (best_val_l1 - early_stop_min_delta):
                         best_val_l1 = mean_val_l1
                         best_val_step = global_step
                         no_improve_evals = 0
@@ -368,25 +662,41 @@ def main() -> None:
                             best_val_l1 = mean_val_l1
                             best_val_step = global_step
                             torch.save(ckpt, save_dir / f"best_{stage_tag}_policy.pt")
-                        if args.early_stop_patience > 0 and no_improve_evals >= args.early_stop_patience:
-                            tqdm.write(f"[early_stop] plateaued at step {global_step} (best={best_val_l1:.4f} @ step {best_val_step}).")
+                        if early_stop_patience > 0 and no_improve_evals >= early_stop_patience:
+                            tqdm.write(
+                                f"[early_stop] plateaued at step {global_step} "
+                                f"(best={best_val_l1:.4f} @ step {best_val_step})."
+                            )
                             stop_early = True
+                    best_train_ckpt = _assemble_best_train_ckpt()
                     if best_train_ckpt is not None:
                         torch.save(best_train_ckpt, save_dir / f"best_train_{stage_tag}_policy.pt")
                     if stop_early:
                         break
                     model.train()
-                    model.stage_clf.eval()
+                    step_window_t0 = time.perf_counter()
+                    step_window_samples = 0
     except KeyboardInterrupt:
         tqdm.write(f"\n[interrupt] Caught Ctrl+C at step {global_step}. Saving latest checkpoint...")
     finally:
         if global_step > 0:
             latest_path = save_dir / f"latest_{stage_tag}_policy.pt"
-            torch.save({"global_step": global_step, "epoch": epoch, "model_state_dict": model.state_dict(), "config": cfg}, latest_path)
+            torch.save(
+                {
+                    "global_step": global_step,
+                    "epoch": epoch,
+                    "model_state_dict": _unwrap_state_dict(model),
+                    "config": cfg,
+                },
+                latest_path,
+            )
+            best_train_ckpt = _assemble_best_train_ckpt()
             if best_train_ckpt is not None:
                 torch.save(best_train_ckpt, save_dir / f"best_train_{stage_tag}_policy.pt")
             tqdm.write(f"[saved] latest checkpoint (step={global_step}) -> {latest_path}")
         pbar.close()
+        train_ds.close()
+        val_ds.close()
         if wandb_run is not None:
             wandb_run.finish()
 

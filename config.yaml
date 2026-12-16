@@ -1,4 +1,8 @@
-# Portable Stage-Wise Fused RoboMamba-DINO-ACT Training Config
+# ==============================================================================
+# Stage-Wise Fused RoboMamba-DINO-ACT Training Config (Optimized for NVIDIA RTX 5090)
+# GPU Target: RTX 5090 (32 GB GDDR7, Blackwell sm_120, BF16 + TF32 Tensor Cores)
+# Spatial Grid: pool_grid=12 -> 3 x (12x12) = 432 visual tokens + state + stage = 434 tokens
+# ==============================================================================
 
 paths:
   data_dir: "/mnt/B01819AF18197596/ecm2027_sim_data/Roco_ChamberTask"
@@ -10,13 +14,15 @@ dataset:
     - "first_person_camera_rgb"
     - "left_hand_camera_rgb"
     - "right_hand_camera_rgb"
+  state_key: "obs/joint_pos"
+  action_key: "actions"
   image_size: 224
   val_ratio: 0.10
 
 model:
   dino_backbone: "dinov2_vitl14"
   freeze_dino: true
-  pool_grid: 8
+  pool_grid: 12                   # 12x12 spatial grid per camera (432 dense visual tokens total)
   d_model: 1024
   n_mamba_layers: 8
   n_decoder_layers: 4
@@ -28,15 +34,38 @@ model:
   num_stages: 6
   stage_hidden_dim: 384
   freeze_stage_classifier: true
+  gradient_checkpointing: true    # Keeps peak VRAM ~16-19 GB at batch_size=64 on 32 GB RTX 5090
+
+gripper:
+  convention: "simpler"
+  threshold: 0.5
+  stickiness_steps: 8
+  indices: [14, 15]
 
 training:
-  batch_size: 16          # Increase to 32 or 64 on higher-VRAM GPUs (24GB-80GB)
-  grad_accum_steps: 4     # batch_size * grad_accum_steps = 64 effective batch
-  max_steps: 20000
-  learning_rate: 2.0e-4
+  batch_size: 64                  # Micro-batch of 64 (192 224x224 views/step) for 32 GB RTX 5090
+  val_batch_size: 128             # Fast no-grad evaluation batch size on 32 GB VRAM
+  grad_accum_steps: 2             # 64 x 2 = 128 effective batch size
+  sample_stride: 1                # Full frame density (every frame) enabled by RTX 5090 throughput
+  max_steps: 25000                # Single-stage steps (use 100000 for --stage-id -1 all stages)
+  learning_rate: 3.0e-4           # Sqrt-scaled LR for effective_batch=128 (2e-4 * sqrt(128/64))
+  min_lr: 1.0e-6
   weight_decay: 1.0e-4
-  warmup_steps: 1000
+  betas: [0.9, 0.95]
+  warmup_steps: 1250              # 5% linear warmup before cosine decay
+  lr_schedule: "cosine"
   grad_clip: 1.0
-  num_workers: 4
+  state_noise_std: 0.02
+  eef_weight: 2.5
+  grip_weight: 2.0
+  precision: "bfloat16"           # Native Blackwell 5th-Gen Tensor Core BF16
+  tf32: true                      # Enable TF32 matmul & cuDNN Tensor Cores
+  cudnn_benchmark: true
+  fused_adamw: true               # Single-kernel CUDA fused AdamW
+  compile_model: false            # Optional torch.compile (can enable via --compile)
+  num_workers: 8                  # Parallel HDF5 + augmentation workers to saturate RTX 5090
+  prefetch_factor: 4
   pin_memory: true
   save_every_steps: 500
+  early_stop_patience: 8          # 8 evals (4000 steps) to avoid premature stop before cosine cooldown
+  early_stop_min_delta: 1.0e-4

@@ -1,5 +1,7 @@
-torch>=2.1.0
-torchvision>=0.16.0
+# For NVIDIA RTX 5090 (Blackwell sm_120), install PyTorch with CUDA 12.8+:
+#   pip install --index-url https://download.pytorch.org/whl/cu128 "torch>=2.6.0" "torchvision>=0.21.0"
+torch>=2.6.0
+torchvision>=0.21.0
 h5py>=3.10.0
 numpy>=1.26.0
 pyyaml>=6.0

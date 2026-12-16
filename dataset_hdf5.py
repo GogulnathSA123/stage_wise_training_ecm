@@ -14,6 +14,8 @@ import torchvision.transforms as T
 
 IMAGENET_MEAN = torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)
 IMAGENET_STD = torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1)
+H5_RDCC_NBYTES = 32 * 1024 * 1024  # 32 MB chunk cache per worker handle for high-throughput RTX 5090 I/O
+H5_RDCC_NSLOTS = 10007
 
 
 def remap_manifest_entries(
@@ -21,7 +23,7 @@ def remap_manifest_entries(
     data_dir: Optional[str] = None,
     stage_cache_dir: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    """Remap manifest h5_path and latent_file when running on another PC."""
+    """Remap manifest h5_path and latent_file when running on another PC / cloud GPU."""
     remapped: List[Dict[str, Any]] = []
     data_root = Path(data_dir) if data_dir else None
     cache_root = Path(stage_cache_dir) if stage_cache_dir else None
@@ -30,12 +32,13 @@ def remap_manifest_entries(
         item = dict(ep)
         h5_p = Path(item["h5_path"])
         if data_root is not None and not h5_p.exists():
-            # Expected layout: <data_dir>/<batch>/<episode_dir>/galbot_success.hdf5
             parts = h5_p.parts
-            if len(parts) >= 3:
-                candidate = data_root / parts[-3] / parts[-2] / parts[-1]
-                if candidate.exists():
-                    item["h5_path"] = str(candidate)
+            for depth in (3, 2, 1):
+                if len(parts) >= depth:
+                    candidate = data_root.joinpath(*parts[-depth:])
+                    if candidate.exists():
+                        item["h5_path"] = str(candidate)
+                        break
 
         lat_p = Path(item["latent_file"])
         if cache_root is not None and not lat_p.exists():
@@ -100,14 +103,32 @@ class ECM2027FusedHDF5Dataset(Dataset):
             lat = torch.load(ep["latent_file"], map_location="cpu", weights_only=False)
             self.latents.append(lat)
             t_len = int(ep["num_frames"])
-            for t in range(0, t_len, sample_stride):
+            for t in range(0, t_len, max(1, sample_stride)):
                 self.samples.append((ep_idx, t))
 
         self._h5_handles: Dict[int, h5py.File] = {}
 
+    def __getstate__(self) -> Dict[str, Any]:
+        state = dict(self.__dict__)
+        state["_h5_handles"] = {}
+        return state
+
+    def close(self) -> None:
+        for handle in self._h5_handles.values():
+            try:
+                handle.close()
+            except Exception:
+                pass
+        self._h5_handles.clear()
+
     def _get_demo(self, ep_idx: int):
         if ep_idx not in self._h5_handles:
-            self._h5_handles[ep_idx] = h5py.File(self.entries[ep_idx]["h5_path"], "r")
+            self._h5_handles[ep_idx] = h5py.File(
+                self.entries[ep_idx]["h5_path"],
+                "r",
+                rdcc_nbytes=H5_RDCC_NBYTES,
+                rdcc_nslots=H5_RDCC_NSLOTS,
+            )
         f = self._h5_handles[ep_idx]
         return f["data/demo_0"] if "data" in f and "demo_0" in f["data"] else f
 
@@ -122,14 +143,18 @@ class ECM2027FusedHDF5Dataset(Dataset):
 
         cam_tensors: List[torch.Tensor] = []
         for cam in self.cameras:
-            img = torch.from_numpy(np.asarray(obs[cam][t])).permute(2, 0, 1).float().unsqueeze(0) / 255.0
-            if img.shape[-2:] != (self.image_size, self.image_size):
-                img = F.interpolate(
-                    img, size=(self.image_size, self.image_size), mode="bilinear", align_corners=False, antialias=True
-                )
-            img_t = img.squeeze(0)
+            img_t = torch.from_numpy(np.asarray(obs[cam][t])).permute(2, 0, 1).float().div_(255.0)
             if self.img_aug is not None:
-                img_t = self.img_aug(img_t).clamp(0.0, 1.0)
+                # Single-pass crop+resize preserves crisp high-frequency edges for pool_grid=12
+                img_t = self.img_aug(img_t).clamp_(0.0, 1.0)
+            elif img_t.shape[-2:] != (self.image_size, self.image_size):
+                img_t = F.interpolate(
+                    img_t.unsqueeze(0),
+                    size=(self.image_size, self.image_size),
+                    mode="bilinear",
+                    align_corners=False,
+                    antialias=True,
+                ).squeeze(0)
             cam_tensors.append(img_t)
         images = (torch.stack(cam_tensors, dim=0) - IMAGENET_MEAN) / IMAGENET_STD
 

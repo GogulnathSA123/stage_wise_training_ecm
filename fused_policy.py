@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Optional, Tuple
+from typing import Tuple
 
 import torch
 import torch.nn as nn
@@ -30,7 +30,7 @@ class StageFusionBridge(nn.Module):
     def forward(self, stage_h: torch.Tensor, stage_probs: torch.Tensor) -> torch.Tensor:
         x = torch.cat([stage_h, stage_probs], dim=-1)
         feat = self.proj(x)
-        soft_emb = stage_probs @ self.stage_embed.weight
+        soft_emb = stage_probs.to(dtype=self.stage_embed.weight.dtype) @ self.stage_embed.weight
         return self.out_norm(feat + soft_emb).unsqueeze(1)
 
 
@@ -48,7 +48,7 @@ class FusedStageRoboMambaACTPolicy(nn.Module):
         action_dim: int = 20,
         chunk_size: int = 16,
         latent_dim: int = 32,
-        pool_grid: int = 8,
+        pool_grid: int = 12,
         num_stages: int = 6,
         stage_hidden_dim: int = 384,
         stage_d_attn: int = 192,
@@ -56,6 +56,7 @@ class FusedStageRoboMambaACTPolicy(nn.Module):
         stage_num_queries: int = 4,
         stage_top_m_patches: int = 32,
         freeze_stage_classifier: bool = True,
+        gradient_checkpointing: bool = False,
     ) -> None:
         super().__init__()
         self.chunk_size = chunk_size
@@ -64,6 +65,8 @@ class FusedStageRoboMambaACTPolicy(nn.Module):
         self.latent_dim = latent_dim
         self.pool_grid = pool_grid
         self.d_model = d_model
+        self.freeze_dino = freeze_dino
+        self.freeze_stage_classifier = freeze_stage_classifier
 
         self.register_buffer("state_mean", torch.zeros(state_dim))
         self.register_buffer("state_std", torch.ones(state_dim))
@@ -101,7 +104,11 @@ class FusedStageRoboMambaACTPolicy(nn.Module):
             d_model=d_model,
         )
         self.state_encoder = nn.Linear(state_dim, d_model)
-        self.mamba = RoboMambaSequenceEncoder(d_model=d_model, n_layers=n_mamba_layers)
+        self.mamba = RoboMambaSequenceEncoder(
+            d_model=d_model,
+            n_layers=n_mamba_layers,
+            gradient_checkpointing=gradient_checkpointing,
+        )
         self.cvae = CVAEEncoder(
             action_dim=action_dim, state_dim=state_dim, latent_dim=latent_dim, d_model=d_model, chunk_size=chunk_size
         )
@@ -110,10 +117,20 @@ class FusedStageRoboMambaACTPolicy(nn.Module):
             state_dim=state_dim, n_decoder_layers=n_decoder_layers,
         )
 
+    def train(self, mode: bool = True) -> "FusedStageRoboMambaACTPolicy":
+        super().train(mode)
+        if self.freeze_dino:
+            self.vision.dinov2.eval()
+        if self.freeze_stage_classifier:
+            self.stage_clf.eval()
+        return self
+
     def _extract_shared_dino(self, images_flat: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         n_frames, n_cams, c, h, w = images_flat.shape
-        x_flat = images_flat.view(n_frames * n_cams, c, h, w)
-        if not any(p.requires_grad for p in self.vision.dinov2.parameters()):
+        x_flat = images_flat.reshape(n_frames * n_cams, c, h, w)
+        if x_flat.is_cuda:
+            x_flat = x_flat.contiguous(memory_format=torch.channels_last)
+        if self.freeze_dino or not any(p.requires_grad for p in self.vision.dinov2.parameters()):
             with torch.no_grad():
                 feats = self.vision.dinov2.forward_features(x_flat)
         else:
@@ -122,15 +139,15 @@ class FusedStageRoboMambaACTPolicy(nn.Module):
         patch_flat = feats["x_norm_patchtokens"]
         cls_flat = feats["x_norm_clstoken"]
 
-        if self.vision.pool_spatial and self.vision.pool_grid is not None and self.vision.pool_grid < 16:
-            grid_size = int(patch_flat.shape[1] ** 0.5)
-            p2d = patch_flat.view(n_frames * n_cams, grid_size, grid_size, -1).permute(0, 3, 1, 2)
+        grid_size = int(round(patch_flat.shape[1] ** 0.5))
+        if self.vision.pool_spatial and self.vision.pool_grid is not None and self.vision.pool_grid < grid_size:
+            p2d = patch_flat.reshape(n_frames * n_cams, grid_size, grid_size, -1).permute(0, 3, 1, 2).contiguous()
             pooled = F.adaptive_avg_pool2d(p2d, (self.vision.pool_grid, self.vision.pool_grid))
             tokens = pooled.permute(0, 2, 3, 1).reshape(n_frames * n_cams, self.vision.pool_grid ** 2, -1)
         else:
             tokens = patch_flat
 
-        vis_tokens = self.vision.projection(tokens).view(n_frames, n_cams * tokens.shape[1], -1)
-        patch_3cam = patch_flat.view(n_frames, n_cams, patch_flat.shape[1], patch_flat.shape[2])
-        cls_3cam = cls_flat.view(n_frames, n_cams, cls_flat.shape[1])
+        vis_tokens = self.vision.projection(tokens).reshape(n_frames, n_cams * tokens.shape[1], -1)
+        patch_3cam = patch_flat.reshape(n_frames, n_cams, patch_flat.shape[1], patch_flat.shape[2])
+        cls_3cam = cls_flat.reshape(n_frames, n_cams, cls_flat.shape[1])
         return vis_tokens, patch_3cam, cls_3cam
