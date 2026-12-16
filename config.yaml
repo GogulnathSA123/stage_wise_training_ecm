@@ -1,0 +1,42 @@
+# Portable Stage-Wise Fused RoboMamba-DINO-ACT Training Config
+
+paths:
+  data_dir: "/mnt/B01819AF18197596/ecm2027_sim_data/Roco_ChamberTask"
+  stage_latent_cache_dir: "/mnt/B01819AF18197596/classifier_complete_model_ecm/stage_latent_cache"
+  save_dir: "./checkpoints"
+
+dataset:
+  cameras:
+    - "first_person_camera_rgb"
+    - "left_hand_camera_rgb"
+    - "right_hand_camera_rgb"
+  image_size: 224
+  val_ratio: 0.10
+
+model:
+  dino_backbone: "dinov2_vitl14"
+  freeze_dino: true
+  pool_grid: 8
+  d_model: 1024
+  n_mamba_layers: 8
+  n_decoder_layers: 4
+  chunk_size: 16
+  latent_dim: 32
+  kl_weight: 10.0
+  state_dim: 77
+  action_dim: 20
+  num_stages: 6
+  stage_hidden_dim: 384
+  freeze_stage_classifier: true
+
+training:
+  batch_size: 16          # Increase to 32 or 64 on higher-VRAM GPUs (24GB-80GB)
+  grad_accum_steps: 4     # batch_size * grad_accum_steps = 64 effective batch
+  max_steps: 20000
+  learning_rate: 2.0e-4
+  weight_decay: 1.0e-4
+  warmup_steps: 1000
+  grad_clip: 1.0
+  num_workers: 4
+  pin_memory: true
+  save_every_steps: 500

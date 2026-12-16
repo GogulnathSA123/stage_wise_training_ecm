@@ -1,0 +1,49 @@
+import warnings
+import torch
+import torch.nn as nn
+
+
+class DINOv2VisionBackbone(nn.Module):
+    """Pre-trained DINOv2 visual backbone for dense spatial patch representation."""
+
+    def __init__(self, model_name="dinov2_vits14", d_model=512, freeze=True, pool_spatial=True, pool_grid=4):
+        super().__init__()
+        self.model_name = model_name
+        self.pool_spatial = pool_spatial
+        self.pool_grid = pool_grid
+
+        print(f"Loading pre-trained DINOv2 backbone '{model_name}' with pool_grid={pool_grid}...")
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", category=UserWarning, module=".*dinov2.*")
+            self.dinov2 = torch.hub.load("facebookresearch/dinov2", model_name)
+
+        self.raw_embed_dim = self.dinov2.embed_dim
+
+        if freeze:
+            print("Freezing DINOv2 parameters for fast training and low GPU memory footprint.")
+            for param in self.dinov2.parameters():
+                param.requires_grad = False
+
+        self.projection = nn.Linear(self.raw_embed_dim, d_model)
+
+    def forward(self, x):
+        B, N_cams, C, H, W = x.shape
+        x_flat = x.view(B * N_cams, C, H, W)
+        if self.training and not any(p.requires_grad for p in self.dinov2.parameters()):
+            with torch.no_grad():
+                features = self.dinov2.forward_features(x_flat)
+        else:
+            features = self.dinov2.forward_features(x_flat)
+
+        patch_tokens = features["x_norm_patchtokens"]
+        if self.pool_spatial and self.pool_grid is not None and self.pool_grid < 16:
+            B_N, N_patches, E = patch_tokens.shape
+            grid_size = int(N_patches ** 0.5)
+            patches_2d = patch_tokens.view(B_N, grid_size, grid_size, E).permute(0, 3, 1, 2)
+            pooled_2d = nn.functional.adaptive_avg_pool2d(patches_2d, (self.pool_grid, self.pool_grid))
+            tokens = pooled_2d.permute(0, 2, 3, 1).reshape(B_N, self.pool_grid * self.pool_grid, E)
+        else:
+            tokens = patch_tokens
+
+        projected = self.projection(tokens)
+        return projected.view(B, N_cams * projected.shape[1], -1)
